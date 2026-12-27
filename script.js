@@ -14,10 +14,11 @@ if ('serviceWorker' in navigator) {
 
 // ২. চাঁদের বয়স বের করার ফাংশন (জ্যোতির্বিজ্ঞান লজিক)
 function getMoonAge() {
-    const date = new Date(), lp = 2551443;
-    const now = new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
-    const new_moon = new Date(1970, 0, 7, 20, 35, 0);
-    return Math.floor((((now.getTime() - new_moon.getTime()) / 1000) % lp) / (24 * 3600)) + 1;
+    const synodicMonthSeconds = 2551443;
+    const newMoon = new Date('1970-01-07T20:35:00Z');
+    const elapsedSeconds = (Date.now() - newMoon.getTime()) / 1000;
+    const ageDays = ((elapsedSeconds % synodicMonthSeconds) + synodicMonthSeconds) % synodicMonthSeconds / 86400;
+    return Math.floor(ageDays) + 1;
 }
 
 // ৩. লোকেশন অ্যাড্রেস বের করার ফাংশন
@@ -38,8 +39,8 @@ async function fetchAddress(lat, lon) {
 // ৪. ইন-ডেপথ বিশ্লেষণের HTML জেনারেটর (বিস্তারিত ব্যাখ্যাসহ)
 function generateInDepthAnalysis(cur, finalFeels, rain, dewPoint, uv) {
     const temp = Math.round(cur.air_temperature);
-    const cloud = cur.cloud_area_fraction;
-    const pressure = cur.air_pressure_at_sea_level;
+    const cloud = Number.isFinite(cur.cloud_area_fraction) ? cur.cloud_area_fraction : 0;
+    const pressure = Number.isFinite(cur.air_pressure_at_sea_level) ? cur.air_pressure_at_sea_level : null;
     const moonAge = getMoonAge();
 
     // মেঘের অবস্থার ব্যাখ্যা
@@ -49,7 +50,9 @@ function generateInDepthAnalysis(cur, finalFeels, rain, dewPoint, uv) {
     let comfortDesc = dewPoint > 21 ? "বাতাসে জলীয় বাষ্প বেশি থাকায় ভ্যাপসা গরম লাগতে পারে।" : "বাতাস বেশ আরামদায়ক।";
     
     // বায়ুচাপের ব্যাখ্যা
-    let pressureDesc = pressure < 1005 ? "বায়ুচাপ কম, বৃষ্টির সম্ভাবনা আছে।" : "বায়ুচাপ স্বাভাবিক, স্থিতিশীল আবহাওয়া।";
+    let pressureDesc = pressure === null
+        ? "বায়ুচাপের তথ্য পাওয়া যায়নি।"
+        : pressure < 1005 ? "বায়ুচাপ কম, বৃষ্টির সম্ভাবনা আছে।" : "বায়ুচাপ স্বাভাবিক, স্থিতিশীল আবহাওয়া।";
 
     // UV সতর্কবার্তা
     let uvDesc = uv < 3 ? "নিরাপদ" : uv < 6 ? "মাঝারি (ছাতা ব্যবহার করুন)" : "তীব্র (সরাসরি রোদ এড়িয়ে চলুন)";
@@ -99,23 +102,34 @@ function sendToSW(temp, feelsLike, address) {
 async function updateSkyWatch(lat, lon) {
     try {
         const address = await fetchAddress(lat, lon);
-        document.getElementById('location-display').innerHTML = `<i class="fas fa-map-marker-alt"></i> ${address}`;
+        const locationDisplay = document.getElementById('location-display');
+        locationDisplay.replaceChildren();
+        const locationIcon = document.createElement('i');
+        locationIcon.className = 'fas fa-map-marker-alt';
+        locationDisplay.append(locationIcon, document.createTextNode(` ${address}`));
 
         const weatherRes = await fetch(`https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, {
-            headers: { 'User-Agent': 'SkyWatch/1.0' }
+            headers: { Accept: 'application/json' }
         });
         if (!weatherRes.ok) throw new Error(`Weather API error: ${weatherRes.status}`);
         const data = await weatherRes.json();
         const timeseries = data.properties.timeseries;
+        if (!Array.isArray(timeseries) || timeseries.length === 0) {
+            throw new Error('Weather API returned no forecast data');
+        }
 
         const sunRes = await fetch(`https://api.sunrise-sunset.org/json?lat=${lat}&lng=${lon}&formatted=0`);
         if (!sunRes.ok) throw new Error(`Sun API error: ${sunRes.status}`);
         const sunData = await sunRes.json();
+        const hasSunTimes = sunData.status === 'OK' && sunData.results;
 
         const cur = timeseries[0].data.instant.details;
         const rawTemp = cur.air_temperature;
         const hum = cur.relative_humidity;
-        const windKmh = (cur.wind_speed * 3.6).toFixed(1);
+        const windKmh = (cur.wind_speed || 0) * 3.6;
+        if (!Number.isFinite(rawTemp) || !Number.isFinite(hum)) {
+            throw new Error('Weather API returned incomplete current conditions');
+        }
 
         // --- সংশোধিত লজিক: ২০°C লিমিট সেট করা হয়েছে ---
         let feelsLike = rawTemp <= 20 
@@ -124,11 +138,21 @@ async function updateSkyWatch(lat, lon) {
         
         const finalTemp = Math.round(rawTemp);
         const finalFeels = Math.round(feelsLike);
-        const uv = cur.ultraviolet_index_clear_sky || 0;
-        const rain = timeseries[0].data.next_1_hours ? timeseries[0].data.next_1_hours.details.precipitation_amount : 0;
-        const fTime = (iso) => new Date(iso).toLocaleTimeString('bn-BD', { hour: '2-digit', minute: '2-digit' });
+        const uv = Number.isFinite(cur.ultraviolet_index_clear_sky) ? cur.ultraviolet_index_clear_sky : 0;
+        const rain = timeseries[0].data.next_1_hours && Number.isFinite(timeseries[0].data.next_1_hours.details.precipitation_amount)
+            ? timeseries[0].data.next_1_hours.details.precipitation_amount
+            : 0;
+        const fTime = (iso) => {
+            if (!iso) return 'তথ্য নেই';
+            const date = new Date(iso);
+            return Number.isNaN(date.getTime())
+                ? 'তথ্য নেই'
+                : date.toLocaleTimeString('bn-BD', { hour: '2-digit', minute: '2-digit' });
+        };
 
-        let dewPoint = Math.round(cur.dew_point_temperature || (rawTemp - (100 - hum) / 5));
+        let dewPoint = Math.round(Number.isFinite(cur.dew_point_temperature)
+            ? cur.dew_point_temperature
+            : rawTemp - (100 - hum) / 5);
 
         // UI আপডেট: weather-main
         document.getElementById('weather-main').innerHTML = `
@@ -138,14 +162,14 @@ async function updateSkyWatch(lat, lon) {
 
         // গ্রিড আপডেট (৮টি আইটেম)
         document.getElementById('weather-details').innerHTML = `
-            <div class="detail-item"><i class="fas fa-cloud"></i> মেঘ: ${cur.cloud_area_fraction}%</div>
-            <div class="detail-item"><i class="fas fa-gauge-high"></i> বায়ুচাপ: ${cur.air_pressure_at_sea_level}hPa</div>
+            <div class="detail-item"><i class="fas fa-cloud"></i> মেঘ: ${Number.isFinite(cur.cloud_area_fraction) ? cur.cloud_area_fraction : 'তথ্য নেই'}${Number.isFinite(cur.cloud_area_fraction) ? '%' : ''}</div>
+            <div class="detail-item"><i class="fas fa-gauge-high"></i> বায়ুচাপ: ${Number.isFinite(cur.air_pressure_at_sea_level) ? cur.air_pressure_at_sea_level + 'hPa' : 'তথ্য নেই'}</div>
             <div class="detail-item"><i class="fas fa-sun"></i> UV ইনডেক্স: ${uv}</div>
             <div class="detail-item"><i class="fas fa-droplet"></i> বৃষ্টিপাত: ${rain}mm</div>
             <div class="detail-item"><i class="fas fa-tint"></i> শিশিরাঙ্ক: ${dewPoint}°C</div>
             <div class="detail-item"><i class="fas fa-moon"></i> চাঁদের বয়স: ${getMoonAge()} দিন</div>
-            <div class="detail-item"><i class="fas fa-sun"></i> সূর্যোদয়: ${fTime(sunData.results.sunrise)}</div>
-            <div class="detail-item"><i class="fas fa-mountain-sun"></i> সূর্যাস্ত: ${fTime(sunData.results.sunset)}</div>
+            <div class="detail-item"><i class="fas fa-sun"></i> সূর্যোদয়: ${hasSunTimes ? fTime(sunData.results.sunrise) : 'তথ্য নেই'}</div>
+            <div class="detail-item"><i class="fas fa-mountain-sun"></i> সূর্যাস্ত: ${hasSunTimes ? fTime(sunData.results.sunset) : 'তথ্য নেই'}</div>
         `;
 
         // ইন-ডেপথ ডিটেইলস আপডেট
@@ -159,14 +183,17 @@ async function updateSkyWatch(lat, lon) {
 
         // ফোরকাস্ট স্লাইডার (Hourly)
         let hourlyHtml = '';
-        for(let i=1; i<=24; i++) {
+        for(let i=1; i < timeseries.length && i <= 24; i++) {
             const hData = timeseries[i];
-            const hTime = new Date(hData.time).getHours() + ":00";
+            const hDate = new Date(hData.time);
+            const hTime = Number.isNaN(hDate.getTime()) ? 'তথ্য নেই' : hDate.getHours() + ":00";
+            const hTemp = hData.data.instant.details.air_temperature;
+            if (!Number.isFinite(hTemp)) continue;
             hourlyHtml += `
                 <div class="hourly-item">
                     <span>${hTime}</span><br>
                     <i class="fas fa-cloud-sun" style="color:#facc15"></i><br>
-                    <span>${Math.round(hData.data.instant.details.air_temperature)}°</span>
+                    <span>${Math.round(hTemp)}°</span>
                 </div>`;
         }
         document.getElementById('hourly-forecast').innerHTML = hourlyHtml;
@@ -183,8 +210,8 @@ async function updateSkyWatch(lat, lon) {
             }
         });
         let dailyHtml = '';
-        Object.keys(dailyData).slice(1, 8).forEach(date => {
-            const dayName = new Date(date).toLocaleDateString('bn-BD', { weekday: 'long' });
+        Object.keys(dailyData).sort().slice(0, 7).forEach(date => {
+            const dayName = new Date(`${date}T12:00:00`).toLocaleDateString('bn-BD', { weekday: 'long' });
             dailyHtml += `
                 <div class="daily-item">
                     <span>${dayName}</span>
