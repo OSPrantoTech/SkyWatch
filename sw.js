@@ -5,8 +5,8 @@ const ASSETS = [
   './index.html',
   './style.css',
   './script.js',
-  './logo.png',
-  'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css'
+  './manifest.json',
+  './logo.png'
 ];
 
 // Install: Cache static assets and take control immediately
@@ -69,7 +69,7 @@ self.addEventListener('notificationclick', (event) => {
         return client.focus();
       }
       // Otherwise, open a new window
-      return clients.openWindow('/');
+        return clients.openWindow('./');
     })
   );
 });
